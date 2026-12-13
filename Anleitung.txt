@@ -1,0 +1,22 @@
+StundenplanTool offline – Windows 10/11 x64
+Grundlage https://github.com/DexXxter007/StundenplanTool (f7b48a1)
+
+1. ZIP vollständig entpacken und Start.cmd doppelklicken.
+2. Das Konsolenfenster geöffnet lassen. Falls sich der Browser nicht öffnet,
+   die angezeigte Adresse mit 127.0.0.1 in den Browser kopieren.
+3. Beim ersten Start ein Administratorkonto anlegen. Passwort sicher aufheben.
+   Die App versendet keine E-Mails. Passwortzurücksetzung per Mail entfällt.
+4. Angebote und Zeiten in den Einstellungen prüfen, Lehrkräfte und Klassen
+   anlegen und die Klassenreihenfolge für Woche A und B festlegen.
+5. Zum Beenden im Konsolenfenster Strg+C drücken. Nur einmal gleichzeitig starten.
+
+Sicherung
+Nach dem Beenden den gesamten Ordner %LOCALAPPDATA%\StundenplanTool
+kopieren (Pfad im Windows-Explorer einfügen). Er enthält site.db und downloads.
+Zur Wiederherstellung bei geschlossener App den gesicherten Ordner zurückkopieren.
+Die Daten sind unverschlüsselt. Windows-Konto und Sicherungen schützen.
+Der Excel-Export enthält nur einen Teil der Daten.
+
+Quellcode mit Python 3.12
+Abhängigkeiten aus requirements.txt installieren und python start.py ausführen.
+Außerhalb von Windows liegen Daten standardmäßig in ~/StundenplanTool.

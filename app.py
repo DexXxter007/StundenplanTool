@@ -4,11 +4,9 @@ import json # Import json module
 from flask import Flask, render_template, request, redirect, url_for, flash, session, abort, jsonify, send_file, send_from_directory
 from functools import wraps
 from datetime import datetime, timezone, date
-from threading import Thread
 from flask_login import LoginManager, login_user, logout_user, login_required, current_user
 from flask_bcrypt import Bcrypt
 from models import db, User, Lehrer, Angebot, Klasse, Sammelangebot, StundenplanEintrag, Einstellung, Event, KanbanList, KanbanCard, Vertretungsplan, VertretungsplanEintrag, GespeicherterStundenplan, GespeicherterStundenplanEintrag
-from flask_mail import Mail, Message # type: ignore
 from constants import TAGE_DER_WOCHE, LEHRER_FARBEN_MAP, DEFAULT_LEHRER_FARBE_NAME
 from forms import LoginForm
 import scheduler_web
@@ -16,40 +14,23 @@ import io
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Border, Side, Alignment
 from werkzeug.utils import secure_filename
-from itsdangerous import URLSafeTimedSerializer, SignatureExpired
-from dotenv import load_dotenv
+import secrets
+from pathlib import Path
+data = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "StundenplanTool"
+data.mkdir(parents=True, exist_ok=True)
+app = Flask(__name__, instance_path=str(data))
+app.config.update(SECRET_KEY=secrets.token_hex(32), SQLALCHEMY_DATABASE_URI="sqlite:///site.db",
+                  SESSION_COOKIE_SAMESITE="Strict", TRUSTED_HOSTS=["127.0.0.1"])
+@app.before_request
+def local_only():
+    if request.headers.get("Sec-Fetch-Site") == "cross-site" or request.headers.get("Origin", request.host_url.rstrip("/")) != request.host_url.rstrip("/"):
+        abort(403)
 
-
-app = Flask(__name__)
-
-# Lade Umgebungsvariablen aus der .env Datei
-load_dotenv()
-
-# --- Konfiguration ---
-# HINWEIS: SECRET_KEY sollte in einer .env-Datei oder Umgebungsvariable gespeichert werden
-# Wenn du eine .env-Datei verwendest, stelle sicher, dass python-dotenv installiert ist und die .env-Datei geladen wird.
-app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY') or 'your_super_secret_key_here' # Wichtig für WTForms und Sessions
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///site.db' # Oder 'sqlite:///database.db', falls du diese Datei verwendest
-app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-
-# --- Mail Konfiguration (aus Umgebungsvariablen laden) ---
-app.config['MAIL_SERVER'] = os.environ.get('MAIL_SERVER')
-app.config['MAIL_PORT'] = int(os.environ.get('MAIL_PORT'))
-app.config['MAIL_USE_TLS'] = os.environ.get('MAIL_USE_TLS', 'false').lower() in ['true', 'on', '1']
-app.config['MAIL_USERNAME'] = os.environ.get('MAIL_USERNAME')
-app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD')
-app.config['MAIL_DEFAULT_SENDER'] = os.environ.get('MAIL_DEFAULT_SENDER')
-
-# Initialisiere Erweiterungen
 db.init_app(app) # Initialisiere SQLAlchemy mit der App
 bcrypt = Bcrypt(app) # Initialisiere Bcrypt mit der App
 login_manager = LoginManager(app) # Initialisiere LoginManager mit der App
-mail = Mail(app) # Initialisiere Flask-Mail
 login_manager.login_view = 'login' # Die Route, zu der umgeleitet wird, wenn Login erforderlich ist
 login_manager.login_message_category = 'info' # Kategorie für Flash-Nachrichten
-
-# --- Token Serializer für Passwort-Reset ---
-s = URLSafeTimedSerializer(app.config['SECRET_KEY'])
 
 # --- Rollen-Definitionen ---
 ROLE_ADMIN = 'Admin'
@@ -73,22 +54,6 @@ def role_required(allowed_roles):
 @login_manager.user_loader
 def load_user(user_id):
     return User.query.get(int(user_id))
-
-# --- Hilfsfunktion für asynchronen E-Mail-Versand ---
-def send_async_email(app, msg):
-    with app.app_context():
-        try:
-            mail.send(msg)
-        except Exception as e:
-            print(f"Fehler beim Senden der E-Mail: {e}")
-
-def send_email(subject, recipients, html_body, text_body):
-    """Erstellt und versendet eine E-Mail in einem separaten Thread."""
-    if not app.config.get('MAIL_USERNAME') or not app.config.get('MAIL_PASSWORD'):
-        print("WARNUNG: MAIL_USERNAME oder MAIL_PASSWORD nicht konfiguriert. E-Mail wird nicht gesendet.")
-        return
-    msg = Message(subject, recipients=recipients, body=text_body, html=html_body)
-    Thread(target=send_async_email, args=(app, msg)).start()
 
 # --- Routen ---
 @app.route("/")
@@ -156,7 +121,19 @@ def login():
     if current_user.is_authenticated:
         return redirect(url_for('stundenplan_anzeigen'))
     form = LoginForm() # Use the updated LoginForm
+    setup = User.query.first() is None
+    if setup:
+        form.submit.label.text = "Administratorkonto erstellen"
     if form.validate_on_submit():
+        if setup:
+            name = form.username.data.strip()
+            password = form.password.data
+            if not 1 <= len(name) <= 20 or not 8 <= len(password.encode()) <= 72 or password != request.form.get("confirm"):
+                flash("Name mit 1–20 Zeichen und zwei gleiche Passwörter mit 8–72 Bytes erforderlich.", "danger")
+                return redirect(url_for("login"))
+            db.session.add(User(username=name, email="admin@localhost.invalid", role=ROLE_ADMIN,
+                                password=bcrypt.generate_password_hash(password).decode()))
+            db.session.commit()
         user = User.query.filter_by(username=form.username.data).first() # Authenticate by username
         if user and bcrypt.check_password_hash(user.password, form.password.data):
             login_user(user, remember=form.remember.data)
@@ -165,52 +142,7 @@ def login():
             return redirect(next_page) if next_page else redirect(url_for('stundenplan_anzeigen'))
         else:
             flash('Anmeldung fehlgeschlagen. Bitte Benutzername und Passwort prüfen.', 'danger')
-    return render_template('login.html', title='Anmelden', form=form)
-
-@app.route('/reset_password', methods=['GET', 'POST'])
-def reset_password_request():
-    if current_user.is_authenticated:
-        return redirect(url_for('stundenplan_anzeigen'))
-    if request.method == 'POST':
-        email = request.form.get('email')
-        user = User.query.filter_by(email=email).first()
-        if user:
-            token = s.dumps(user.email, salt='password-reset-salt')
-            reset_url = url_for('reset_token', token=token, _external=True)
-            html = render_template('email/reset_password.html', reset_url=reset_url)
-            text = render_template('email/reset_password.txt', reset_url=reset_url)
-            send_email("Passwort zurücksetzen für Stundentool", [user.email], html, text)
-        flash('Wenn ein Konto mit dieser E-Mail existiert, wurde eine Anleitung zum Zurücksetzen des Passworts gesendet.', 'info')
-        return redirect(url_for('login'))
-    return render_template('request_reset.html', title='Passwort zurücksetzen')
-
-@app.route("/reset_password/<token>", methods=['GET', 'POST'])
-def reset_token(token):
-    if current_user.is_authenticated:
-        return redirect(url_for('stundenplan_anzeigen'))
-    try:
-        email = s.loads(token, salt='password-reset-salt', max_age=1800) # 30 Minuten gültig
-    except SignatureExpired:
-        flash('Der Link zum Zurücksetzen des Passworts ist abgelaufen.', 'danger')
-        return redirect(url_for('reset_password_request'))
-    except Exception:
-        flash('Der Link zum Zurücksetzen des Passworts ist ungültig.', 'danger')
-        return redirect(url_for('reset_password_request'))
-    
-    user = User.query.filter_by(email=email).first_or_404()
-
-    if request.method == 'POST':
-        password = request.form.get('password')
-        if password:
-            hashed_password = bcrypt.generate_password_hash(password).decode('utf-8')
-            user.password = hashed_password
-            db.session.commit()
-            flash('Dein Passwort wurde erfolgreich aktualisiert. Du kannst dich jetzt anmelden.', 'success')
-            return redirect(url_for('login'))
-        else:
-            flash('Das Passwort darf nicht leer sein.', 'danger')
-
-    return render_template('reset_token.html', title='Neues Passwort festlegen', token=token)
+    return render_template('login.html', title='Offline-Einrichtung' if setup else 'Anmelden', setup=setup, form=form)
 
 @app.route('/logout')
 def logout():
@@ -918,18 +850,6 @@ def plan_erstellen():
         db.session.rollback()
         flash(f'Fehler beim Speichern des neuen Plans: {e}', 'danger')
     return redirect(url_for('stundenplan_verwaltung'))
-    # Benachrichtigung senden
-    try:
-        users_to_notify = User.query.filter(User.email.isnot(None)).all()
-        if users_to_notify:
-            recipients = [user.email for user in users_to_notify]
-            html = render_template('email/stundenplan_notification.html')
-            text = render_template('email/stundenplan_notification.txt')
-            send_email("Stundenplan wurde aktualisiert", recipients, html, text)
-            flash(f'Benachrichtigung über Plan-Update an {len(recipients)} Benutzer gesendet.', 'info')
-    except Exception as e:
-        flash(f"Fehler beim Senden der Benachrichtigungs-E-Mails: {e}", "warning")
-    return redirect(url_for('stundenplan_verwaltung'))
 
 def parse_zeiten(text):
     """Hilfsfunktion zum Parsen des Zeiten-Strings in eine strukturierte Liste."""
@@ -1031,6 +951,7 @@ def benutzer_delete(user_id):
     return redirect(url_for('benutzer_verwalten'))
 
 @app.route('/kalender')
+@login_required
 def kalender():
     return render_template('kalender.html', title='Kalender')
 
@@ -1308,10 +1229,11 @@ def angebot_delete(angebot_id):
     return redirect(url_for('einstellungen'))
 
 @app.route('/api/stundenplan/update', methods=['POST'])
+@login_required
+@role_required([ROLE_ADMIN, ROLE_PLANER])
 def stundenplan_update():
     data = request.json
     try:
-        print("DEBUG /api/stundenplan/update:", data)
         # Unterstütze beide Varianten: name/id für Klasse, Angebot, Lehrer
         woche = data.get("woche")
         klasse = (data.get("klasse") or data.get("klasse_name") or "").strip()
@@ -1452,10 +1374,11 @@ def stundenplan_update():
         return jsonify({"success": False, "error": str(e)}), 500
 
 @app.route('/api/stundenplan/delete', methods=['POST'])
+@login_required
+@role_required([ROLE_ADMIN, ROLE_PLANER])
 def stundenplan_delete():
     data = request.json
     try:
-        print("DEBUG /api/stundenplan/delete:", data)
 
         # 1. Prüfe, ob das empfangene Objekt wirklich ein dict ist
         if not isinstance(data, dict):
@@ -1594,27 +1517,7 @@ def api_events_add():
     db.session.add(event)
     db.session.commit()
 
-    # Benachrichtigung an Admins und Planer senden
-    try:
-        users_to_notify = User.query.filter(User.role.in_([ROLE_ADMIN, ROLE_PLANER]), User.email.isnot(None)).all()
-        if users_to_notify:
-            recipients = [user.email for user in users_to_notify]
-            html = render_template('email/kalender_notification.html', event=event, creator=current_user)
-            text = render_template('email/kalender_notification.txt', event=event, creator=current_user)
-            send_email(f"Neuer Kalendereintrag: {event.title}", recipients, html, text)
-    except Exception as e:       
-        print(f"Fehler beim Senden der Kalender-Benachrichtigung: {e}")
     return jsonify({"status": "success", "id": event.id, "message": "Event erstellt"})
-    #email Benachrichtigungen
-    try:
-        users_to_notify = User.query.filter(User.role.in_([ROLE_ADMIN, ROLE_PLANER]), User.email.isnot(None)).all()
-        recipients = [user.email for user in users_to_notify]
-        html = render_template('email/kalender_notification.html', event=event, creator=current_user)
-        text = render_template('email/kalender_notification.txt', event=event, creator=current_user)
-        send_email(f"Neuer Kalendereintrag: {event.title}", recipients, html, text)
-    except Exception as e:
-        print(f"Fehler beim Senden der Kalender-Benachrichtigung: {e}")
-
 @app.route('/api/events/update/<int:event_id>', methods=['POST'])
 @login_required
 @role_required([ROLE_ADMIN, ROLE_PLANER])
@@ -1644,14 +1547,6 @@ def api_event_approve(event_id):
     event = Event.query.get_or_404(event_id)
     event.status = 'approved'
     db.session.commit()
-    # --- NEU: Benachrichtigung senden ---
-    try:
-        if event.user and event.user.email:
-            html = render_template('email/event_approved.html', event=event, creator=event.user)
-            text = render_template('email/event_approved.txt', event=event, creator=event.user)
-            send_email(f"Dein Termin wurde genehmigt: {event.title}", [event.user.email], html, text)
-    except Exception as e:
-        app.logger.error(f"Fehler beim Senden der Genehmigungs-E-Mail: {e}")
     return jsonify({"status": "success", "message": "Termin genehmigt."})
 
 @app.route('/api/events/reject/<int:event_id>', methods=['POST'])
@@ -1661,14 +1556,6 @@ def api_event_reject(event_id):
     event = Event.query.get_or_404(event_id)
     event.status = 'rejected'
     db.session.commit()
-    # --- NEU: Benachrichtigung senden ---
-    try:
-        if event.user and event.user.email:
-            html = render_template('email/event_rejected.html', event=event, creator=event.user)
-            text = render_template('email/event_rejected.txt', event=event, creator=event.user)
-            send_email(f"Dein Termin wurde abgelehnt: {event.title}", [event.user.email], html, text)
-    except Exception as e:
-        app.logger.error(f"Fehler beim Senden der Ablehnungs-E-Mail: {e}")
     return jsonify({"status": "success", "message": "Termin abgelehnt."})
 
 def style_worksheet(ws, header_fill_color="4F81BD"):
@@ -1721,6 +1608,7 @@ def style_worksheet(ws, header_fill_color="4F81BD"):
         ws.column_dimensions[column_letter].width = adjusted_width
 
 @app.route('/excel_export', methods=['POST'])
+@login_required
 def excel_export():
     # Angebote
     angebote = Angebot.query.order_by(Angebot.name).all()
@@ -1879,7 +1767,7 @@ def profil():
 # Datei-Downloads
 # =====================================================================
 
-UPLOAD_FOLDER = os.path.join(os.path.dirname(__file__), 'downloads')
+UPLOAD_FOLDER = os.path.join(app.instance_path, 'downloads')
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 ALLOWED_EXTENSIONS = {'pdf', 'docx', 'xlsx', 'xls', 'csv', 'txt', 'zip', 'png', 'jpg', 'jpeg'}
 

@@ -36,16 +36,14 @@
                                     {{ form.password(class="form-control") }}
                                 {% endif %}
                             </div>
-                            <div class="form-check mb-3">
-                                {{ form.remember(class="form-check-input") }}
-                                {{ form.remember.label(class="form-check-label") }}
-                            </div>
+{% if setup %}
+<label for="confirm">Passwort wiederholen</label>
+<input id="confirm" class="form-control mb-3" type="password" name="confirm" required>
+<p>Mindestens 8 Zeichen. Bitte sicher aufbewahren. Offline ist kein Zurücksetzen per E-Mail möglich.</p>
+{% endif %}
                         </fieldset>
                         <div class="form-group mb-3">
                             {{ form.submit(class="btn btn-primary w-100") }}
-                        </div>
-                        <div class="text-center">
-                            <a href="{{ url_for('reset_password_request') }}">Passwort vergessen?</a>
                         </div>
                     </form>
                 </div>
